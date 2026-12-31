@@ -1,11 +1,11 @@
 {
   "schemaVersion": 1,
   "id": "tbrn.oc-plugin",
-  "name": "TBRN Opencode",
-  "version": "1.1.0",
+  "name": "TBRN OpenCode",
+  "version": "1.2.0",
   "author": "sulav",
   "license": "MIT",
-  "description": "OpenCode session stats in your Omarchy bar. Daily and per-model token use, agent and subagent activity, the dispatch graph, peak hours, tools, and cost.",
+  "description": "Inspect local OpenCode usage, agent handoffs and token history from the bar.",
   "kinds": [
     "bar-widget"
   ],
@@ -14,8 +14,8 @@
     "barWidget": "Panel.qml"
   },
   "barWidget": {
-    "displayName": "TBRN Opencode",
-    "description": "One bar icon and one panel with Dashboard, Story and Overview tabs, read from your local OpenCode database.",
+    "displayName": "TBRN OpenCode",
+    "description": "Inspect local OpenCode usage, agent handoffs and token history from the bar.",
     "category": "AI",
     "aliases": [
       "tbrn",
@@ -24,7 +24,13 @@
     ],
     "allowMultiple": false,
     "defaults": {
-      "refreshIntervalSec": 900
+      "refreshIntervalSec": 900,
+      "autoRefresh": true,
+      "defaultRange": "7d",
+      "showToday": false,
+      "showNames": false,
+      "useCli": false,
+      "openTab": "last"
     },
     "schema": [
       {
@@ -35,7 +41,44 @@
         "max": 3600,
         "step": 30,
         "defaultValue": 900
+      },
+      {
+        "type": "boolean",
+        "key": "autoRefresh",
+        "label": "Refresh while using the widget",
+        "defaultValue": true
+      },
+      {
+        "type": "string",
+        "key": "defaultRange",
+        "label": "Default range (7d, 28d, 52w or all)",
+        "defaultValue": "7d"
+      },
+      {
+        "type": "string",
+        "key": "openTab",
+        "label": "Open to (last, activity, agents or totals)",
+        "defaultValue": "last"
+      },
+      {
+        "type": "boolean",
+        "key": "showToday",
+        "label": "Show today’s tokens in the bar",
+        "defaultValue": false
+      },
+      {
+        "type": "boolean",
+        "key": "showNames",
+        "label": "Show local model, agent and tool names",
+        "defaultValue": false
+      },
+      {
+        "type": "boolean",
+        "key": "useCli",
+        "label": "Read separate OpenCode command totals",
+        "defaultValue": false
       }
-    ]
+    ],
+    "defaultSection": "right"
   }
 }

@@ -15,6 +15,9 @@ import json
 import os
 import sqlite3
 import sys
+import time
+from datetime import date, datetime
+from pathlib import Path
 import tempfile
 import unittest
 from io import StringIO
@@ -57,24 +60,20 @@ CREATE TABLE part (session_id TEXT, data TEXT, time_created INT, time_updated IN
 class CollectorTestCase(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
-        collect.CACHE_DIR = self._tmp.name
-        collect.TOOLS_CACHE = os.path.join(self._tmp.name, "tools.json")
-        collect.OPENCODE_STATS_CACHE = os.path.join(self._tmp.name, "stats.json")
-        # Tests must never shell out to `opencode stats --json` (a live
-        # server may make that wait up to 30 s). Most fixtures exercise the
-        # overlay-off path anyway; the empty-DB test additionally proves the
-        # overlay stays off with no stats source.
-        self._stats_stub = mock.patch.object(
-            collect, "_get_opencode_stats", return_value=None)
-        self._stats_stub.start()
+        self.temp = Path(self._tmp.name)
+        self.cache = self.temp / "cache"
+        self.addCleanup(self._tmp.cleanup)
+        self.mock_vars = mock.patch.multiple(collect, CACHE_DIR=self.cache,
+                                             DB_PATH=self.temp / "missing.db")
+        self.mock_vars.start()
+        self.addCleanup(self.mock_vars.stop)
 
-    def tearDown(self):
-        self._stats_stub.stop()
-        self._tmp.cleanup()
+    def fixture(self, name="fixture.db"):
+        return self.temp / name
 
     # ---- fixture builders -------------------------------------------------
     def v2_db(self, sessions=(), messages=(), with_part=True):
-        db = tempfile.mktemp(suffix=".db")
+        db = self.fixture()
         c = sqlite3.connect(db)
         c.execute(V2_SESSION_DDL)
         c.execute(V2_MESSAGE_DDL)
@@ -92,7 +91,7 @@ class CollectorTestCase(unittest.TestCase):
         return db
 
     def legacy_db(self, sessions=(), parts=()):
-        db = tempfile.mktemp(suffix=".db")
+        db = self.fixture()
         c = sqlite3.connect(db)
         c.execute(LEGACY_SESSION_DDL)
         c.execute(LEGACY_PART_DDL)
@@ -151,7 +150,7 @@ class CollectorTestCase(unittest.TestCase):
 class TestV2Path(CollectorTestCase):
     def test_v2_fixture_counts_tokens_including_reasoning(self):
         db = self.v2_db(sessions=[self.v2_row()])
-        r = collect.build_record(db_path=db)
+        r = collect.build_record(db_path=db, show_names=True)
         self.assertEqual(r["allTime"]["tokens"], 185)  # 100+50+20+10+5
         self.assertEqual(r["allTime"]["sessions"], 1)
         self.assertEqual(r["allTime"]["cost"], 1.0)
@@ -166,12 +165,12 @@ class TestV2Path(CollectorTestCase):
         db = self.v2_db(
             sessions=[self.v2_row()],
             messages=[("m1", "s1", "assistant", data)])
-        r = collect.build_record(db_path=db)
+        r = collect.build_record(db_path=db, show_names=True)
         tools = {t["name"]: t["calls"] for t in r["tools"]}
         self.assertEqual(tools, {"edit": 2, "shell": 1})
 
     def test_empty_v2_with_legacy_history_falls_back_to_legacy(self):
-        db = tempfile.mktemp(suffix=".db")
+        db = self.fixture()
         c = sqlite3.connect(db)
         c.execute(V2_SESSION_DDL)
         c.execute(V2_MESSAGE_DDL)
@@ -181,7 +180,7 @@ class TestV2Path(CollectorTestCase):
                   self.legacy_row())
         c.commit()
         c.close()
-        r = collect.build_record(db_path=db)
+        r = collect.build_record(db_path=db, show_names=True)
         self.assertEqual(r["allTime"]["sessions"], 1)
         self.assertEqual(r["allTime"]["tokens"], 17)
         self.assertEqual(r["agents"], [{"name": "docs", "sessions": 1}])
@@ -193,7 +192,7 @@ class TestV2Path(CollectorTestCase):
             self.v2_row(id="child2", agent="tester", parent_id="parent"),
         ]
         db = self.v2_db(sessions=sessions)
-        r = collect.build_record(db_path=db)
+        r = collect.build_record(db_path=db, show_names=True)
         disp = {(d["from"], d["to"]): d["count"] for d in r["dispatch"]}
         self.assertEqual(disp, {("build", "coder"): 1, ("build", "tester"): 1})
 
@@ -203,7 +202,7 @@ class TestV2Path(CollectorTestCase):
             self.v2_row(id="sub", agent="coder", parent_id="top"),
         ]
         db = self.v2_db(sessions=sessions)
-        r = collect.build_record(db_path=db)
+        r = collect.build_record(db_path=db, show_names=True)
         self.assertEqual([(a["name"], a["sessions"]) for a in r["agents"]],
                          [("build", 1)])
         self.assertEqual([(a["name"], a["sessions"]) for a in r["subagents"]],
@@ -211,111 +210,121 @@ class TestV2Path(CollectorTestCase):
 
 
 class TestStatsOverlay(CollectorTestCase):
-    """The opencode-stats overlay contract: non-empty local data gets the
-    official numbers, an empty local table gets genuine zeros."""
+    def fake_cli(self, script):
+        path = self.temp / "opencode"
+        path.write_text("#!/bin/sh\n" + script + "\n")
+        path.chmod(0o700)
+        return mock.patch.dict(os.environ, {"PATH": str(self.temp)})
 
-    def setUp(self):
-        super().setUp()
-        self.oc = {
-            "streak": 22, "activeDays": 30, "sessions": 618, "subagents": 259,
-            "prompts": 4321, "steps": 8642, "cost": 14.94,
-            "tokens": {"input": 10, "output": 20, "reasoning": 5,
-                       "cache": {"read": 30, "write": 0}},
-        }
+    def test_cli_separate_and_cached(self):
+        db = self.v2_db(sessions=[self.v2_row()])
+        data = json.dumps({"sessions": 618, "prompts": 4321, "steps": 8642,
+                           "streak": 22, "activeDays": 30, "cost": 14.94,
+                           "tokens": {"input": 10, "cache": {"read": 20}},
+                           "unused": "PRIVATE_CANARY"})
+        with mock.patch.object(collect, "DB_PATH", db), self.fake_cli(f"printf '%s' '{data}'"):
+            original = collect.build_record(use_cli=True)
+            warm = collect.build_record(use_cli=True)
+            fresh = collect.build_record(use_cli=True, fresh=True)
+        self.assertEqual(original["allTime"]["sessions"], 1)
+        self.assertEqual(original["stats"]["sessions"], 1)
+        self.assertEqual(original["stats"]["activeDays"], 1)
+        self.assertEqual(original["stats"]["bestStreak"], 1)
+        self.assertEqual(original["stats"]["oc_sessions"], 618)
+        self.assertEqual(original["stats"]["oc_cost"], 14.94)
+        self.assertEqual(original["source"]["cli"], "available")
+        self.assertEqual(warm["source"]["cli"], "cached")
+        self.assertEqual(fresh["source"]["cli"], "available")
+        self.assertNotIn("PRIVATE_CANARY", (self.cache / "stats-v4.json").read_text())
 
-    def _with_stats(self, sessions, stats=None, patch=True):
-        db = self.v2_db(sessions=sessions)
-        if not patch:
-            return collect.build_record(db_path=db)
-        return_value = self.oc if stats is None else stats
-        with mock.patch.object(collect, "_get_opencode_stats",
-                               return_value=return_value):
-            return collect.build_record(db_path=db)
+    def test_failures_keep_local_data(self):
+        db = self.v2_db(sessions=[self.v2_row()])
+        cases = (("exit 2", "cli_failed"), ("printf 'bad-json'", "cli_invalid"),
+                 ("printf '{\"sessions\":true}'", "cli_invalid"),
+                 ("sleep() { while :; do :; done; }; sleep", "cli_timeout"))
+        with mock.patch.multiple(collect, DB_PATH=db, CLI_SECONDS=.2):
+            for script, reason in cases:
+                with self.subTest(reason=reason), self.fake_cli(script):
+                    observed = collect.build_record(use_cli=True, fresh=True)
+                    self.assertEqual(observed["status"], "partial")
+                    self.assertEqual(observed["reason"], reason)
+                    self.assertEqual(observed["allTime"]["tokens"], 185)
+            (self.temp / "opencode").unlink()
+            with mock.patch.dict(os.environ, {"PATH": str(self.temp)}):
+                observed = collect.build_record(use_cli=True)
+                self.assertEqual(observed["reason"], "cli_missing")
+                self.assertEqual(observed["allTime"]["sessions"], 1)
 
-    def test_overlay_applies_when_local_table_has_sessions(self):
-        s = self._with_stats([self.v2_row(id="x")])
-        self.assertEqual(s["stats"]["sessions"], 618)
-        self.assertEqual(s["stats"]["subagents"], 259)
-        self.assertEqual(s["stats"]["bestStreak"], 22)
-        self.assertEqual(s["stats"]["activeDays"], 30)
-        # avgTokens: (10+20+5+30+0) / 30 active days = 65/30 -> 2
-        self.assertEqual(s["stats"]["avgTokens"], 2)
-        self.assertEqual(s["stats"]["oc_sessions"], 618)
-        self.assertEqual(s["stats"]["oc_cost"], 14.94)
-
-    def test_overlay_coerces_missing_tokens_keys(self):
-        self.oc["tokens"] = {}  # cache totally absent
-        s = self._with_stats([self.v2_row(id="x")])
-        self.assertEqual(s["stats"]["avgTokens"], 0)  # 0 / 30 days
-
-    def test_uses_local_values_when_stats_unavailable(self):
-        # patch=False keeps the base setUp stub (stats source unavailable)
-        s = self._with_stats([self.v2_row(id="x")], patch=False)
-        self.assertEqual(s["stats"]["sessions"], 1)
-        self.assertEqual(s["stats"]["activeDays"], 1)
-        self.assertIsNone(s["stats"]["oc_sessions"])
-
-    def test_empty_local_table_reports_genuine_zeros_even_with_stats(self):
-        # Empty v2 table even WITH stats present -> use_overlay stays False
+    def test_does_not_mix_project_empty_or_explicit_fixture_scope(self):
         db = self.v2_db()
-        with mock.patch.object(collect, "_get_opencode_stats",
-                               return_value=self.oc):
-            r = collect.build_record(db_path=db)
-        self.assertEqual(r["allTime"]["sessions"], 0)
-        self.assertEqual(r["stats"]["activeDays"], 0)
-        self.assertEqual(r["stats"]["sessions"], 0)
-        self.assertIsNone(r["stats"]["oc_sessions"])
+        with mock.patch.object(collect, "DB_PATH", db), mock.patch.object(collect, "get_cli") as cli:
+            self.assertEqual(collect.build_record(use_cli=True)["status"], "empty")
+            cli.assert_not_called()
+
+    def test_filtered_usage_does_not_include_tools_or_cli_from_other_projects(self):
+        db = self.v2_db(
+            sessions=[self.v2_row(id="one", project_id="p1"),
+                      self.v2_row(id="two", project_id="p2")],
+            messages=[("m1", "one", "assistant", '{"content":[{"type":"tool","name":"edit"}]}'),
+                      ("m2", "two", "assistant", '{"content":[{"type":"tool","name":"read"}]}')])
+        with mock.patch.object(collect, "DB_PATH", db), mock.patch.object(collect, "get_cli") as cli:
+            observed = collect.build_record(project_id="p1", use_cli=True)
+            self.assertEqual(observed["tools"], [{"name": "edit", "calls": 1}])
+            self.assertEqual(observed["allTime"]["sessions"], 1)
+            self.assertEqual(observed["source"]["scope"], "project")
+            cli.assert_not_called()
 
 
 class TestLegacyPath(CollectorTestCase):
     def test_legacy_fixture(self):
         data = '{"type":"tool","tool":"edit","callID":"c1","state":{"input":{"filePath":"/a/b"}}}'
         db = self.legacy_db(sessions=[self.legacy_row()], parts=[("l1", data)])
-        r = collect.build_record(db_path=db)
+        r = collect.build_record(db_path=db, show_names=True)
         self.assertEqual(r["allTime"]["tokens"], 17)
         self.assertEqual(r["tools"], [{"name": "edit", "calls": 1}])
 
 
 class TestFailureHandling(CollectorTestCase):
     def test_missing_db_yields_zero_state(self):
-        r = collect.build_record(db_path="/nonexistent/db.sqlite")
+        r = collect.build_record(db_path=self.fixture("missing.db"))
         self.assertEqual(r["allTime"]["sessions"], 0)
         self.assertEqual(r["stats"]["activeDays"], 0)
         self.assertEqual(len(r["hours"]), 24)
+        self.assertEqual((r["status"], r["reason"]), ("unavailable", "db_missing"))
 
     def test_corrupt_db_yields_zero_state_not_crash(self):
-        db = tempfile.mktemp(suffix=".db")
+        db = self.fixture()
         with open(db, "w") as f:
             f.write("this is not a database")
-        r = collect.build_record(db_path=db)
+        r = collect.build_record(db_path=db, show_names=True)
         self.assertEqual(r["allTime"]["sessions"], 0)
         self.assertEqual(r["stats"]["activeDays"], 0)  # genuine zeros, no overlay
-        os.unlink(db)
+        self.assertEqual((r["status"], r["reason"]), ("error", "db_corrupt"))
 
     def test_empty_db_reports_genuine_zeros_no_overlay_leak(self):
         db = self.v2_db()
-        r = collect.build_record(db_path=db)
+        r = collect.build_record(db_path=db, show_names=True)
         self.assertEqual(r["allTime"]["sessions"], 0)
         self.assertEqual(r["stats"]["activeDays"], 0)
         self.assertIsNone(r["stats"]["oc_sessions"])
 
     def test_missing_tables_yield_zero_state(self):
-        db = tempfile.mktemp(suffix=".db")
+        db = self.fixture()
         c = sqlite3.connect(db)
         c.commit()
         c.close()
-        r = collect.build_record(db_path=db)
+        r = collect.build_record(db_path=db, show_names=True)
         self.assertEqual(r["allTime"]["sessions"], 0)
 
     def test_missing_part_table_degrades_to_empty_tools(self):
-        db = tempfile.mktemp(suffix=".db")
+        db = self.fixture()
         c = sqlite3.connect(db)
         c.execute(LEGACY_SESSION_DDL)
         c.execute("INSERT INTO session VALUES (%s)" % ",".join("?" * 13),
                   self.legacy_row())
         c.commit()
         c.close()
-        r = collect.build_record(db_path=db)
+        r = collect.build_record(db_path=db, show_names=True)
         self.assertEqual(r["tools"], [])
         self.assertEqual(r["allTime"]["sessions"], 1)
 
@@ -330,13 +339,15 @@ class TestFailureHandling(CollectorTestCase):
             self.v2_row(id="c", model="not-json{{{", time_created=-5),
         ]
         db = self.v2_db(sessions=sessions)
-        r = collect.build_record(db_path=db)
+        r = collect.build_record(db_path=db, show_names=True)
         self.assertEqual(r["allTime"]["sessions"], 3)
-        forked = [m for m in r["models"] if m["name"] == "Forked"]
-        self.assertEqual(forked[0]["sessions"], 2)  # NULL + malformed model
-        # zero/negative timestamps bucket to "now", never to 1970
-        for day in r["daily"]:
-            self.assertTrue(day["date"].startswith("20"))
+        unknown = [m for m in r["models"] if m["name"] == "?"]
+        self.assertEqual(unknown[0]["sessions"], 2)
+        self.assertEqual(r["coverage"]["undated"], 2)
+        self.assertFalse(r["coverage"]["complete"])
+        self.assertEqual(r["allTime"]["datedTokens"], 185)
+        self.assertEqual(len(r["daily"]), 1)
+
 
 
 class TestAggregation(CollectorTestCase):
@@ -349,13 +360,13 @@ class TestAggregation(CollectorTestCase):
             self.v2_row(id="d3", time_created=base + 2 * day_ms),       # day 2 (streak 3)
         ]
         db = self.v2_db(sessions=sessions)
-        r = collect.build_record(db_path=db)
+        r = collect.build_record(db_path=db, show_names=True)
         self.assertEqual([d["sessions"] for d in r["daily"]], [1, 1, 1])
         self.assertGreaterEqual(r["stats"]["bestStreak"], 3)
 
     def test_hours_histogram_always_length_24(self):
         db = self.v2_db(sessions=[self.v2_row()])
-        r = collect.build_record(db_path=db)
+        r = collect.build_record(db_path=db, show_names=True)
         self.assertEqual(len(r["hours"]), 24)
         self.assertEqual(sum(r["hours"]), 1)
 
@@ -367,7 +378,7 @@ class TestAggregation(CollectorTestCase):
                         model='{"id":"m2","providerID":"prov"}'),
         ]
         db = self.v2_db(sessions=sessions)
-        r = collect.build_record(db_path=db)
+        r = collect.build_record(db_path=db, show_names=True)
         providers = {p["name"]: p["sessions"] for p in r["providers"]}
         self.assertEqual(providers, {"prov": 2})
         models = {m["id"]: m["sessions"] for m in r["models"]}
@@ -376,7 +387,7 @@ class TestAggregation(CollectorTestCase):
 
 class TestOutputContract(CollectorTestCase):
     def test_main_emits_valid_json_even_on_corrupt_db(self):
-        db = tempfile.mktemp(suffix=".db")
+        db = self.fixture()
         with open(db, "w") as f:
             f.write("junk")
         out = StringIO()
@@ -385,17 +396,121 @@ class TestOutputContract(CollectorTestCase):
              mock.patch("sys.stdout", out):
             collect.main()
         r = json.loads(out.getvalue())
-        self.assertEqual(sorted(r.keys()), sorted(
-            ["generatedAt", "allTime", "stats", "daily", "models", "agents",
-             "subagents", "tools", "dispatch", "hours", "providers",
-             "projects"]))
-        os.unlink(db)
+        self.assertEqual(r["schemaVersion"], 3)
+        self.assertEqual((r["status"], r["reason"]), ("error", "db_corrupt"))
+        self.assertEqual(r["projects"], [])
+        self.assertIsNone(r["generatedAt"])
 
     def test_generated_at_is_utc_iso(self):
         db = self.v2_db(sessions=[self.v2_row()])
-        r = collect.build_record(db_path=db)
+        r = collect.build_record(db_path=db, show_names=True)
         self.assertIn("+00:00", r["generatedAt"])
         os.unlink(db)
+
+
+class TestSnapshots(CollectorTestCase):
+    def test_cache_invalidates_update_delete_and_replacement(self):
+        def message(name):
+            return json.dumps({"content": [{"type": "tool", "name": name}]})
+        db = self.v2_db(sessions=[self.v2_row()], messages=[
+            ("m1", "s1", "assistant", message("read")), ("m2", "s1", "assistant", message("bash"))])
+        before = collect.build_record(db_path=db)
+        self.assertEqual(collect.build_record(db_path=db)["tools"], before["tools"])
+        self.assertTrue((self.cache / "tools-v4.json").is_file())
+        with sqlite3.connect(db) as conn:
+            conn.execute("UPDATE session_message SET data = ? WHERE id = 'm1'", (message("edit"),))
+        after = collect.build_record(db_path=db)
+        self.assertEqual(after["tools"], [{"name": "bash", "calls": 1}, {"name": "edit", "calls": 1}])
+        with sqlite3.connect(db) as conn:
+            conn.execute("DELETE FROM session_message WHERE id = 'm1'")
+        self.assertEqual(collect.build_record(db_path=db)["tools"], [{"name": "bash", "calls": 1}])
+        self.assertEqual(collect.build_record(db_path=db)["tools"], collect.build_record(db_path=db, show_names=True)["tools"])
+        db.unlink()
+        same_name = self.v2_db(sessions=[self.v2_row()], messages=[
+            ("n1", "s1", "assistant", message("write"))])
+        self.assertEqual(collect.build_record(db_path=same_name)["tools"], [{"name": "write", "calls": 1}])
+
+    def test_optional_tool_timeout_keeps_session_totals(self):
+        db = self.v2_db(sessions=[self.v2_row()])
+        error = sqlite3.OperationalError("private diagnostics")
+        error.sqlite_errorcode = sqlite3.SQLITE_INTERRUPT
+        with mock.patch.object(collect, "tool_usage", side_effect=error):
+            observed = collect.build_record(db_path=db)
+        self.assertEqual((observed["status"], observed["reason"]), ("partial", "tool_timeout"))
+        self.assertEqual(observed["allTime"]["tokens"], 185)
+        self.assertIsNone(observed["source"]["calls"])
+        self.assertNotIn("private diagnostics", json.dumps(observed))
+
+    def test_wal_change_invalidates_cache(self):
+        db = self.v2_db(sessions=[self.v2_row()])
+        with sqlite3.connect(db) as conn:
+            conn.execute("PRAGMA journal_mode=WAL")
+            collect.build_record(db_path=db)
+            conn.execute("INSERT INTO session_message VALUES (?,?,?,?,?,?,?)",
+                         ("new", "s1", "assistant", 0, 0, 0, '{"content":[{"type":"tool","name":"grep"}]}'))
+            conn.commit()
+            self.assertEqual(collect.build_record(db_path=db)["tools"], [{"name": "grep", "calls": 1}])
+
+    def test_sqlite_io_uses_encoded_read_only_uri(self):
+        db = self.v2_db(sessions=[self.v2_row()])
+        weird = db.rename(db.with_name("sum #?.db"))
+        before = weird.read_bytes()
+        self.assertEqual(collect.build_record(db_path=weird)["allTime"]["sessions"], 1)
+        self.assertEqual(weird.read_bytes(), before)
+
+    def test_legacy_id_gap_is_partial_and_deduplicated(self):
+        db = self.v2_db(sessions=[self.v2_row(id="s1")], with_part=False)
+        with sqlite3.connect(db) as conn:
+            conn.execute(LEGACY_SESSION_DDL)
+            conn.execute("INSERT INTO session VALUES (" + ",".join("?" * 13) + ")", self.legacy_row(id="s1"))
+            conn.execute("INSERT INTO session VALUES (" + ",".join("?" * 13) + ")", self.legacy_row(id="old"))
+        observed = collect.build_record(db_path=db)
+        self.assertEqual((observed["status"], observed["reason"]), ("partial", "migration_gap"))
+        self.assertEqual(observed["allTime"]["sessions"], 1)
+        self.assertFalse(observed["coverage"]["complete"])
+
+    def test_busy_and_incompatible_are_typed(self):
+        db = self.v2_db(sessions=[self.v2_row()])
+        with sqlite3.connect(db) as conn:
+            conn.execute("BEGIN EXCLUSIVE")
+            self.assertEqual(collect.build_record(db_path=db)["reason"], "db_busy")
+        with sqlite3.connect(db) as conn:
+            conn.execute("ALTER TABLE session_v2 RENAME COLUMN tokens_input TO changed")
+        self.assertEqual(collect.build_record(db_path=db)["reason"], "db_schema")
+
+    def test_privacy_default_and_limited_names_mode(self):
+        canary = "PRIVATE_CANARY"
+        msg = json.dumps({"content": [{"type": "tool", "name": canary,
+                                      "state": {"input": {"path": "/tmp/" + canary}}},
+                                     {"type": "tool", "name": "<img>" + canary}]})
+        db = self.v2_db(sessions=[self.v2_row(agent=canary, project_id=canary, title=canary,
+                                             model=json.dumps({"id": canary, "providerID": canary}))],
+                        messages=[("m", "s1", "assistant", msg)])
+        result = collect.build_record(db_path=db)
+        self.assertNotIn(canary, json.dumps(result))
+        self.assertNotIn(canary, (self.cache / "tools-v4.json").read_text())
+        self.assertEqual(result["models"][0]["name"], "Model 1")
+        explicit = collect.build_record(db_path=db, show_names=True)
+        self.assertEqual(explicit["models"][0]["name"], canary)
+        self.assertNotIn("<img>", json.dumps(explicit))
+        self.assertEqual(explicit["projects"], [])
+
+    def test_calendar_streaks_in_negative_zone_with_dst_and_leap(self):
+        dates = [date(2024, 2, day) for day in range(25, 30)]
+        dates += [date(2024, 3, day) for day in (9, 10)]
+        try:
+            with mock.patch.dict(os.environ, {"TZ": "America/New_York"}):
+                time.tzset()
+                now = int(datetime(2024, 3, 11, 0, 2).timestamp() * 1000)
+                rows = [self.v2_row(id=str(d), time_created=int(datetime(d.year, d.month, d.day, 0, 2)
+                        .timestamp() * 1000)) for d in dates]
+                r = collect.build_record(db_path=self.v2_db(sessions=rows), now_ms=now)
+                self.assertEqual([row["date"] for row in r["daily"]], [d.isoformat() for d in dates])
+                self.assertEqual(r["stats"]["bestStreak"], 5)
+                self.assertEqual(r["stats"]["currentStreak"], 2)
+                self.assertEqual(r["coverage"]["offsetMinutes"], -240)
+        finally:
+            time.tzset()
 
 
 if __name__ == "__main__":

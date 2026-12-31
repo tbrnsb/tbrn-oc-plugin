@@ -1,114 +1,153 @@
 import QtQuick
-import Quickshell
 import Quickshell.Io
+import "Activity.js" as Activity
 
-// Runs collect.py on a timer and on manual refresh, parses its one JSON
-// record, and exposes it as `record`. Deliberately simple: unlike
-// omarchy.agents (which discovers many files), this is a single subprocess
-// that prints a single JSON object.
 Item {
-  id: root
-  visible: false
+    id: root
+    visible: false
 
-  property var settings: ({})
+    property var settings: ({})
+    property bool open: false
+    property var record: null
+    property string failure: ""
+    property double attemptedAt: 0
+    property int revision: 0
 
-  // The parsed contract record, or null before the first successful run.
-  property var record: null
-  // Bumped every time `record` is replaced, so views re-evaluate.
-  property int revision: 0
+    readonly property bool busy: watchdog.running || runner.running
+    readonly property bool showNames: settings.showNames === true
+    readonly property bool useCli: settings.useCli === true
+    readonly property bool showToday: settings.showToday === true
+    readonly property string options: String(showNames) + ":" + String(useCli)
+    readonly property int intervalSec: {
+        const value = settings.refreshIntervalSec
+        if (typeof value !== "number" || !Number.isFinite(value)) return 900
+        return Math.max(30, Math.min(3600, Math.round(value / 30) * 30))
+    }
+    readonly property string scriptPath: decodeURIComponent(String(Qt.resolvedUrl("collect.py")).replace(/^file:\/\//, ""))
 
-  // True while the collector process runs. The panel shows this as a quiet
-  // "refreshing" note so a slow cold scan never looks like a freeze.
-  readonly property bool busy: runner.running
+    property string runOptions: ""
+    property string output: ""
+    property bool timedOut: false
+    property bool pending: false
+    property bool ready: false
 
-  // Empty on success. Set when a run fails (non-zero exit, no output, or
-  // unparseable JSON) so the panel can say the data is stale instead of
-  // silently pretending everything is fine.
-  property string lastError: ""
-
-  readonly property string scriptPath:
-    Qt.resolvedUrl("collect.py").toString().replace("file://", "")
-
-  readonly property int refreshIntervalSec: Math.max(30, Number(settings.refreshIntervalSec ?? 900))
-
-  // Project filter for collector ("all" or project_id)
-  property string projectFilter: "all"
-
-  // Coalesce refresh requests: if a run is in flight, remember that another
-  // was asked for and do exactly one more when it exits.
-  property bool pendingRefresh: false
-
-  Process {
-    id: runner
-    running: false
-    command: ["/usr/bin/python3", root.scriptPath, root.projectFilter]
-
-    stdout: StdioCollector {
-      waitForEnd: true
-      onStreamFinished: root.applyRecord(text)
+    function ensureFresh() {
+        if (!ready || busy) return
+        const now = new Date()
+        const calendarChanged = record && !failure && (record.coverage.today !== Activity.key(now)
+            || record.coverage.offsetMinutes !== -now.getTimezoneOffset())
+        if (calendarChanged || !attemptedAt || now.getTime() - attemptedAt >= intervalSec * 1000)
+            start(false)
     }
 
-    stderr: StdioCollector {
-      waitForEnd: true
-      onStreamFinished: {
-        var msg = String(text || "").trim()
-        if (msg !== "") console.warn("tbrn.oc-plugin", msg)
-      }
+    function start(manual) {
+        if (busy) {
+            if (manual) pending = true
+            return
+        }
+        output = ""
+        timedOut = false
+        runOptions = options
+        const command = ["/usr/bin/python3", scriptPath]
+        if (showNames) command.push("--names")
+        if (useCli) command.push("--cli")
+        if (manual) command.push("--fresh")
+        attemptedAt = Date.now()
+        watchdog.restart()
+        launchTimer.restart()
+        runner.exec(command)
     }
 
-    onExited: function(exitCode) {
-      if (exitCode !== 0 && root.lastError === "") {
-        root.lastError = "collector exited with code " + exitCode
-      }
-      if (root.pendingRefresh) {
-        root.pendingRefresh = false
-        Qt.callLater(root.startRun)
-      }
+    function finish(code) {
+        watchdog.stop()
+        launchTimer.stop()
+        killTimer.stop()
+        if (runOptions !== options) {
+            pending = pending || open || showToday
+        } else if (timedOut) {
+            failure = "timeout"
+        } else if (code !== 0 || !output || output.length > 2500000) {
+            failure = "collector_failed"
+        } else {
+            try {
+                const parsed = JSON.parse(output)
+                if (!Activity.valid(parsed)) failure = "collector_invalid"
+                else if (parsed.status === "error" || parsed.status === "unavailable")
+                    failure = parsed.reason
+                else {
+                    record = parsed
+                    failure = ""
+                    revision++
+                }
+            } catch (_) {
+                failure = "collector_invalid"
+            }
+        }
+        output = ""
+        if (pending) {
+            pending = false
+            Qt.callLater(function() { if (root.ready) root.start(true) })
+        }
     }
-  }
 
-  Timer {
-    interval: root.refreshIntervalSec * 1000
-    running: true
-    repeat: true
-    triggeredOnStart: true
-    onTriggered: root.refreshAll()
-  }
-
-  function startRun() {
-    if (runner.running) return
-    runner.running = true
-  }
-
-  // Replace the record only on a successful parse. A failed run leaves the
-  // last-good record in place so the widget never blanks out permanently.
-  function applyRecord(text) {
-    var raw = String(text || "").trim()
-    if (raw === "") {
-      lastError = "collector returned no output"
-      console.warn("tbrn.oc-plugin", "collector returned no output")
-      return
+    onOpenChanged: if (open) ensureFresh()
+    onShowTodayChanged: if (showToday) ensureFresh()
+    onOptionsChanged: {
+        if (!ready) return
+        // Drop name-bearing results immediately if privacy settings changed.
+        record = null
+        attemptedAt = 0
+        failure = ""
+        if (!busy && (open || showToday)) ensureFresh()
     }
-    try {
-      var parsed = JSON.parse(raw)
-      if (parsed && typeof parsed === "object" && parsed.allTime !== undefined) {
-        record = parsed
-        revision++
-        lastError = ""
-      } else {
-        lastError = "collector JSON missing required fields"
-      }
-    } catch (e) {
-      lastError = "bad JSON from collector"
-      console.warn("tbrn.oc-plugin", "bad JSON from collector:", e)
-    }
-  }
 
-  function refreshAll() {
-    if (runner.running) {
-      pendingRefresh = true
-      return
+    Component.onCompleted: {
+        ready = true
+        if (open || showToday) ensureFresh()
     }
-    startRun()
-  }
+    Component.onDestruction: {
+        ready = false
+        if (runner.running) runner.signal(15)
+    }
+
+    Process {
+        id: runner
+        stdout: StdioCollector {
+            waitForEnd: true
+            onStreamFinished: root.output = text
+        }
+        onStarted: launchTimer.stop()
+        onExited: function(exitCode, exitStatus) {
+            Qt.callLater(function() { if (root.ready) root.finish(exitStatus === 0 ? exitCode : -1) })
+        }
+    }
+    Timer {
+        id: launchTimer
+        interval: 1500
+        onTriggered: if (!runner.running) root.finish(-1)
+    }
+
+    Timer {
+        interval: root.intervalSec * 1000
+        repeat: true
+        running: (root.open || root.showToday) && root.settings.autoRefresh !== false
+        onTriggered: root.ensureFresh()
+    }
+    Timer {
+        id: watchdog
+        interval: 24000
+        onTriggered: {
+            root.timedOut = true
+            root.failure = "timeout"
+            if (runner.running) {
+                runner.signal(15)
+                killTimer.start()
+            } else root.finish(-1)
+        }
+    }
+    Timer {
+        id: killTimer
+        interval: 800
+        onTriggered: if (runner.running) runner.signal(9)
+    }
 }
