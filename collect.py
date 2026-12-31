@@ -23,6 +23,9 @@ CACHE_VERSION = 4
 SQL_SECONDS = 18
 CLI_SECONDS = 3
 MAX_BYTES = 2 * 1024 * 1024
+# A single assistant message can include several MiB of tool output.
+# Keep this budget separate from the small CLI and aggregate-cache limits.
+MAX_TOOL_BYTES = 8 * 1024 * 1024
 MAX_INT = 2**53 - 1
 MAX_ROWS = 64
 TOKEN_KEYS = ("input", "output", "reasoning", "cache_read", "cache_write")
@@ -282,10 +285,10 @@ def tool_usage(conn, family, messages, session, where, params, names, revision):
 
     join = f"AND m.session_id IN (SELECT s.id FROM {session} s WHERE 1=1 {where})"
     kind = "AND m.type = 'assistant'" if family == "v2" else ""
-    data_column = f"CASE WHEN length(CAST(m.data AS BLOB)) <= {MAX_BYTES} THEN m.data END"
+    data_column = f"CASE WHEN length(CAST(m.data AS BLOB)) <= {MAX_TOOL_BYTES} THEN m.data END"
     rows = conn.execute(
         f"SELECT {data_column} FROM {messages} m WHERE "
-        f"(length(CAST(m.data AS BLOB)) > {MAX_BYTES} OR m.data LIKE '%\"tool\"%') {kind} {join}",
+        f"(length(CAST(m.data AS BLOB)) > {MAX_TOOL_BYTES} OR m.data LIKE '%\"tool\"%') {kind} {join}",
         params,
     )
     counts = Counter()
@@ -471,7 +474,7 @@ def build_record(db_path=None, now_ms=None, project_id=None, *, show_names=False
             conn.set_progress_handler(lambda: time.monotonic() > expiry, 2000)
             conn.execute("BEGIN")
             conn.execute("PRAGMA trusted_schema = OFF")
-            cache_key = [first, CACHE_VERSION] if not project and not show_names else None
+            cache_key = [first, CACHE_VERSION, MAX_TOOL_BYTES] if not project and not show_names else None
             tools = aggregate(conn, record, project, show_names, cache_key)
             if tools is not None and cache_key and fingerprint(path) == first:
                 cache_write("tools-v4.json", {"value": tools, "revision": cache_key})

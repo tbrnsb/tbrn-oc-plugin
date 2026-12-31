@@ -20,14 +20,14 @@ The collector emits one JSON object. Schema 3 adds `status`, `reason`, `attempte
 
 A read transaction keeps session, agent and tool queries on the same snapshot. The session table must supply an ID, parent ID, creation time and input and output token columns. Available auxiliary columns and message tables supply the other metrics. The newer populated table wins when both formats exist. The collector marks partial coverage when legacy-only IDs remain and avoids mixing overlapping records.
 
-The tool cache keys its aggregate to the database, WAL and journal identity and change timestamps. Inserts, updates, deletes and replacements require a new scan. If the source changes during collection, the collector skips writing that result to cache. The cache keeps no underlying prompts, paths or private names. Scope-specific and name-bearing tool queries skip this cache. Each tool payload is bounded before parsing. SQLite has a 350 ms busy timeout and an 18 s query budget. The optional CLI has a 3 s timeout and a bounded output buffer. The QML runner adds a 24 s deadline.
+The tool cache keys its aggregate to the database, WAL and journal identity and change timestamps. Inserts, updates, deletes and replacements require a new scan. If the source changes during collection, the collector skips writing that result to cache. The cache keeps no underlying prompts, paths or private names. Scope-specific and name-bearing tool queries skip this cache. Each message is limited to 8 MiB before parsing. A 3 MiB regression fixture confirms that the collector counts the call without copying its output into the cache. SQLite has a 350 ms busy timeout and an 18 s query budget. The optional CLI has a 3 s timeout and a bounded output buffer. The QML runner adds a 24 s deadline.
 
 ## Checks
 
 - Omarchy 4.6.1-1 and Qt 6.12.1. Run `omarchy plugin validate "$PWD"` and `qmllint -I <import-root> --max-warnings 0 Main.qml Panel.qml`, with `<import-root>/qs` pointing to the installed Omarchy shell directory.
 - In nested Hyprland with synthetic history, the two appearances rendered Activity, Agents, Totals, help, missing data and an empty store. The light session also demonstrated stale results after a fresh read failed. The second capture round confirmed aligned metrics and no plugin scene errors.
 - Dark and light fixture captures measured text contrast of 18.76:1 and 18.16:1, and chart bars of 8.03:1 and 6.24:1. A final pass increased the contrast of idle control outlines and zero markers.
-- 33 Python cases plus five chart/date cases passed from a clean package. The Python tests create their own databases and replace OpenCode and notification commands with fixtures.
+- 34 Python cases plus five chart/date cases passed from a clean package. The Python tests create their own databases and replace OpenCode and notification commands with fixtures.
 - A 196 MiB synthetic store with 160 sessions and 50,320 message rows returned identical 50,480 tool calls on cold and warm runs. The measured wall times were 1.73 s cold and 0.14 s warm, with 0.98 s and 0.10 s user CPU. The combined high-water memory measurement was about 29 MiB.
 - OpenCode stores with no supported table are reported as incompatible. The collector treats incomplete data as a lower bound. Values for days without records can be unknown in that case.
 

@@ -72,7 +72,7 @@ omarchy bar set tbrn.oc-plugin refreshIntervalSec 600 --json
 
 `Main.qml` runs one bounded collector at a time. `collect.py` opens `${XDG_DATA_HOME:-$HOME/.local/share}/opencode/opencode.db` read-only. It uses one SQLite snapshot for related counts and prefers the populated newer tables. If older records remain outside the new store, the panel reports partial coverage.
 
-Token totals sum the recorded input, output, reasoning, cache read and cache write columns. OpenCode’s recorded cost is informational and may differ from a bill. Where session line totals are absent, the widget can estimate changes from completed edit, write and patch calls. These estimates count operations, including overwrites. A missing value appears as **Unavailable**.
+Token totals sum the recorded input, output, reasoning, cache read and cache write columns. OpenCode’s recorded cost is informational and may differ from a bill. Where session line totals are absent, the widget can estimate changes from completed edit, write and patch calls. These estimates count operations, including overwrites. A missing value appears as **Unavailable**. Messages larger than 8 MiB are skipped before parsing. The panel flags incomplete tool counts and keeps session totals available.
 
 The optional OpenCode command can count a different scope. Its totals appear in a separate section. The widget refreshes that command’s five-minute cache when you select **Refresh**. If a database refresh fails, the panel keeps the last successful reading in memory and marks it stale.
 

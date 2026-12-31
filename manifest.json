@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "tbrn.oc-plugin",
   "name": "TBRN OpenCode",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "author": "sulav",
   "license": "MIT",
   "description": "Inspect local OpenCode usage, agent handoffs and token history from the bar.",

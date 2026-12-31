@@ -409,6 +409,22 @@ class TestOutputContract(CollectorTestCase):
 
 
 class TestSnapshots(CollectorTestCase):
+    def test_multi_megabyte_tool_results_are_counted_without_cache_payloads(self):
+        canary = "PRIVATE_LARGE_TOOL_RESULT"
+        raw = json.dumps({"content": [{"type": "tool", "name": "read",
+                                      "state": {"output": canary + "x" * (3 * 1024 * 1024)}}]})
+        db = self.v2_db(sessions=[self.v2_row()], messages=[("m", "s1", "assistant", raw)])
+        with mock.patch.object(collect, "MAX_TOOL_BYTES", 1024):
+            limited = collect.build_record(db_path=db)
+        self.assertEqual(limited["reason"], "tool_data")
+        self.assertEqual(limited["allTime"]["sessions"], 1)
+        # The same database must be rescanned when the reader budget changes.
+        full = collect.build_record(db_path=db)
+        self.assertEqual(full["status"], "ready")
+        self.assertEqual(full["tools"], [{"name": "read", "calls": 1}])
+        self.assertNotIn(canary, json.dumps(full))
+        self.assertNotIn(canary, (self.cache / "tools-v4.json").read_text())
+
     def test_cache_invalidates_update_delete_and_replacement(self):
         def message(name):
             return json.dumps({"content": [{"type": "tool", "name": name}]})
