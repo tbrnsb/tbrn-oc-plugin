@@ -1,114 +1,36 @@
-# Audit — tbrn.oc-plugin (2026-10-30)
+# TBRN OpenCode verification
 
-Evidence-backed review of the repository before any changes. Each confirmed
-item was reproduced with a command; see "Evidence" per finding.
+## Design and behavior
 
-## Baseline
+The panel keeps the robot and the three original destinations, now named Activity, Agents and Totals. The bar uses the host foreground and draws the robot without an icon font. The popup uses Omarchy’s keyboard panel and theme roles for its surface, fonts, position and motion.
 
-- `collect.py` 471 lines, `Panel.qml` 1069, `Main.qml` 89, `manifest.json` 35, `README.md` 70.
-- Python 3.14.7. `qmllint` at `/usr/lib/qt6/bin/qmllint`.
-- Clean git tree at 71d6dfe. Deployed copy under
-  `~/.config/omarchy/plugins/tbrn.oc-plugin/` is byte-identical to the repo.
-- Warm-cache collector run: 0.65s. Cold (part-table scan): 21s.
-- No LICENSE, no .gitignore, no tests, no CI.
+| Surface | Findings addressed | Verification |
+| --- | --- | --- |
+| Bar and popup | A hard-coded icon and palette behaved poorly on light and transparent bars. Opening the popup forced a reread. | The robot follows the bar foreground. Opening a fresh result uses the existing reading. |
+| Activity | The old year and all-time views projected a fixed span. The 28-day chart and lifetime totals could use different denominators. | The four charts and the Activity headline use the same dates. Calendar tests cover DST, leap day, empty buckets and history past 600 days. |
+| Agents | The dispatch graph could imply a parent identity the database did not record. Dense bars depended on small hover targets. | Handoffs use readable parent-to-child rows and mark an unknown parent. The hourly chart has keyboard inspection and a values list. |
+| Totals | CLI numbers could overwrite local counts and hide missing data. Model and tool names could leave the process as raw strings. | Sectioned local and optional CLI counts. Unavailable fields keep their own state. Custom labels use aliases by default. Names in opt-in mode must be bounded identifiers. |
+| Disclosures and help | A single disclosure switch opened unrelated sections. Tab was intercepted as panel navigation. | Each list opens independently. Native focus moves through the fixed header and body; Enter and Space activate the focused control. |
+| Loading and recovery | Missing, corrupt, empty and busy histories looked the same. An optional CLI failure could erase valid data. | Typed DB outcomes and safe recovery messages. A genuine empty store clears old results. Refresh failures retain the last successful reading with its timestamp. |
+| Optional toasts | Agent names appeared in notification bodies. Read failures and concurrent writes could expose details or duplicate events. | Generic completion text by default, locked deduplication, optional elapsed time and tokens, no stderr from the hook. |
 
-## 1. Confirmed bugs
+## Collection contract
 
-### B1 — Corrupt DB crashes the collector (no JSON on stdout)
-`build_record` catches only `sqlite3.OperationalError` (collect.py:308). A
-corrupt/non-SQLite file raises `sqlite3.DatabaseError`, which is the *parent*
-of `OperationalError`, so it is not caught. `main()` then propagates the
-exception → traceback on stderr, **nothing on stdout** → the panel receives no
-record and shows no error. This directly contradicts the stability contract in
-the module docstring ("a malformed DB yields a valid ZERO-STATE record, never a
-crash").
-Evidence: `sqlite3.OperationalError` is not a subclass of `sqlite3.DatabaseError`;
-feeding a text file as the DB raises `DatabaseError`.
+The collector emits one JSON object. Schema 3 adds `status`, `reason`, `attemptedAt`, `source` and `coverage` to the version 2 field set. `generatedAt` is the successful snapshot time, or null when collection fails. `projects` is an empty compatibility field. `stats.oc_*` contain only optional CLI totals.
 
-### B2 — 1M week bars render with zero width (NaN)
-`peakWeek()` (Panel.qml:162-167) does `Math.max(peak, weeks[i])` where
-`weeks[i]` is an object `{tokens,label,formatted}`, not a number. The result is
-`NaN`, so every WeekRow `ratio` is `NaN` and the bar `width` is `NaN` → no bar
-drawn in the 1M TOKENS view.
-Evidence: replicating the function in node returns `peakWeek() = NaN` and
-`barWidth=NaN` for all four weeks.
+A read transaction keeps session, agent and tool queries on the same snapshot. The session table must supply an ID, parent ID, creation time and input and output token columns. Available auxiliary columns and message tables supply the other metrics. The newer populated table wins when both formats exist. The collector marks partial coverage when legacy-only IDs remain and avoids mixing overlapping records.
 
-### B3 — ACTIVITY row overflows; 3 of 7 tiles are clipped
-The ACTIVITY `Row` (Panel.qml:346-387) has 7 tiles, each `width:
-parent.width / 4` = 175% of the available width. Only the first 4 tiles
-(BEST STREAK, ACTIVE DAYS, SESSIONS, SUBAGENTS) are visible; PROMPTS, STEPS and
-CURRENT are clipped off the right edge.
-Evidence: live screenshot of the open panel shows the row cut off after
-SUBAGENTS; 7 × 0.25 = 1.75 width fraction.
+The tool cache keys its aggregate to the database, WAL and journal identity and change timestamps. Inserts, updates, deletes and replacements require a new scan. If the source changes during collection, the collector skips writing that result to cache. The cache keeps no underlying prompts, paths or private names. Scope-specific and name-bearing tool queries skip this cache. Each tool payload is bounded before parsing. SQLite has a 350 ms busy timeout and an 18 s query budget. The optional CLI has a 3 s timeout and a bounded output buffer. The QML runner adds a 24 s deadline.
 
-### B4 — Empty DB leaks real `opencode stats` numbers
-With a session table present but 0 rows, `build_record` still applies the
-`opencode stats --json` overlay, so `stats.activeDays` reports the real value
-(30) while `allTime.sessions` is 0 — an inconsistent, misleading zero-state.
-Evidence: empty fixture DB → `sessions: 0` but `stats.activeDays: 30`.
+## Checks
 
-## 2. Missing / fragile error handling
+- Omarchy 4.6.1-1 and Qt 6.12.1. Run `omarchy plugin validate "$PWD"` and `qmllint -I <import-root> --max-warnings 0 Main.qml Panel.qml`, with `<import-root>/qs` pointing to the installed Omarchy shell directory.
+- In nested Hyprland with synthetic history, the two appearances rendered Activity, Agents, Totals, help, missing data and an empty store. The light session also demonstrated stale results after a fresh read failed. The second capture round confirmed aligned metrics and no plugin scene errors.
+- Dark and light fixture captures measured text contrast of 18.76:1 and 18.16:1, and chart bars of 8.03:1 and 6.24:1. A final pass increased the contrast of idle control outlines and zero markers.
+- 33 Python cases plus five chart/date cases passed from a clean package. The Python tests create their own databases and replace OpenCode and notification commands with fixtures.
+- A 196 MiB synthetic store with 160 sessions and 50,320 message rows returned identical 50,480 tool calls on cold and warm runs. The measured wall times were 1.73 s cold and 0.14 s warm, with 0.98 s and 0.10 s user CPU. The combined high-water memory measurement was about 29 MiB.
+- OpenCode stores with no supported table are reported as incompatible. The collector treats incomplete data as a lower bound. Values for days without records can be unknown in that case.
 
-- **F1** — `_aggregate`'s session query, the `agent_of` query and the projects
-  query all assume every column exists. Schema drift (a future OpenCode
-  version) raises `OperationalError`; after B1 is fixed this degrades to
-  zero_state, which is acceptable but currently untested.
-- **F2** — Line 542 (Panel.qml ALL-TIME) reads `oc_tokens.cache.read` without
-  the `?.` guard that line 114 uses. It works today (real payload always has
-  `cache`) but is inconsistent and would throw if the shape changed.
-- **F3** — `main()` has no top-level guard: any unexpected exception loses the
-  JSON contract entirely (see B1).
-- **F4** — `_local_date(-5000)` buckets an invalid/negative `time_created` into
-  1970-01-01, polluting `daily` and `activeDays`. `None` is handled (falls back
-  to now) but non-positive values are not.
+## Marketplace
 
-## 3. Compatibility risks
-
-- **C1** — Hard dependency on exact `session` columns: `model, agent, parent_id,
-  cost, tokens_input, tokens_output, tokens_cache_read, tokens_cache_write,
-  summary_additions, summary_deletions, time_created, project_id`; and on the
-  `part` table (`data`, `time_updated`, `session_id`) for tools. No schema
-  detection or version documentation.
-- **C2** — `opencode stats --json` output shape is assumed stable (`tokens.cache`,
-  `streak`, `activeDays`, …). Only tested against the current install.
-- **C3** — Tools cache is keyed only on `max(part.time_updated)`, not on the
-  project filter, so a filtered run could reuse the wrong cached tools. Latent
-  today because `projectFilter` is always "all".
-
-## 4. Missing tests
-
-None exist. No collector tests, no QML checks, no fixtures, no test command.
-
-## 5. Documentation gaps
-
-- README claims a working **project filter** (Features bullet) but the Overview
-  dropdown was removed and `projectFilter` is hard-coded to "all" in Main.qml —
-  the feature is not reachable.
-- README quotes hard-coded statistics (585 sessions, 259 subagents, $14.94) that
-  will drift; the live values are 778 / 262 / $14.91.
-- No architecture/data-flow diagram, no troubleshooting, no testing section, no
-  known-limitations, no uninstall, no compatibility matrix.
-- No LICENSE file despite `license: MIT` in the manifest.
-
-## 6. UI / usability problems
-
-- **U1** = B3 (ACTIVITY clipping).
-- **U2** = B2 (1M bars invisible).
-- No stale-data or error indicator: when a refresh fails the panel silently
-  keeps old data with no visual cue (the "updated Ns ago" hero hint is the only
-  signal).
-- Loading vs empty vs error are not distinguished: an empty DB and a failed
-  collector both render the same "No OpenCode sessions yet" text.
-
-## 7. Working correctly — must be preserved
-
-- Collector emits a single valid JSON object with a stable 12-key contract.
-- Read-only DB access via `file:...?mode=ro`.
-- Graceful handling of missing DB (zero_state), NULL/malformed `model`
-  ("Forked"), missing `part` table (tools=[]), NULL tokens (→0).
-- Streak computation, daily/model/agent/subagent/provider/hour aggregation.
-- 5-minute `opencode stats` cache and tools cache (0.65s warm run).
-- Main.qml refresh coalescing (no overlapping runs) and last-good-record
-  retention on parse failure.
-- Three-tab layout, GitHub heatmap, dispatch graph, collapsible rows.
-- Bar robot icon always renders.
+The existing listing is Developer Tools / AI and belongs to `tbrnsb/tbrn-oc-plugin`. The listing’s prior approval applies to the reviewed snapshot. The manifest keeps `tbrn.oc-plugin`, the root widget entry point, schema 1, on-demand activation, and one slot. The package includes its MIT license and root preview. See the [listing approval](https://github.com/omacom/omarchy-plugin-marketplace/issues/13387), [build guide](https://plugins.omarchy.org/publish.html), [submission guide](https://github.com/omacom/omarchy-plugin-marketplace/blob/main/SUBMISSION.md), and [snapshot verification guide](https://github.com/omacom/omarchy-plugin-marketplace/blob/main/VERIFICATION.md).
